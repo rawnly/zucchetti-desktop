@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -29,6 +30,18 @@ func TestPTORequestValidation(t *testing.T) {
 				t.Fatal("expected validation error")
 			}
 		})
+	}
+}
+
+func TestPTOFillScriptQuotesTheRequest(t *testing.T) {
+	from := time.Date(2026, 12, 28, 0, 0, 0, 0, time.Local)
+	js := ptoFillJS(PTORequest{Justification: "FERIE", From: from, To: from.AddDate(0, 0, 4), FullDay: true, Motivation: "a \"b\"\nc';send()//"})
+	want := `const justification="FERIE",from="28-12-2026",to="01-01-2027",motivation="a \"b\"\nc';send()//";`
+	if !strings.Contains(js, want) {
+		t.Errorf("script does not hold %s:\n%s", want, js)
+	}
+	if strings.Contains(js, "$('InvioButton').click()") {
+		t.Error("filling the form must not send it")
 	}
 }
 

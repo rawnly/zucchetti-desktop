@@ -163,48 +163,61 @@ func (s *portalSession) submitPTO(ctx context.Context, request PTORequest) error
 	if err := s.until(ctx, "the leave request form", `return docs().some(d=>[...d.querySelectorAll('select')].some(x=>[...x.options].some(o=>(o.textContent||'').trim()==='FERIE'))&&d.querySelector('textarea'))`, 10*time.Second); err != nil {
 		return err
 	}
-	from, _ := json.Marshal(request.From.Format("02-01-2006"))
-	to, _ := json.Marshal(request.To.Format("02-01-2006"))
-	motivation, _ := json.Marshal(request.Motivation)
-	justification, _ := json.Marshal(request.Justification)
-	js := fmt.Sprintf(`const from=%s,to=%s,motivation=%s,justification=%s;
-const visible=e=>!!(e&&(e.offsetWidth||e.offsetHeight));
-const set=(el,value)=>{const p=el instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(p,'value').set.call(el,value);for(const t of ['input','change'])el.dispatchEvent(new Event(t,{bubbles:true}))};
-let form=null;
-for(const d of docs()){
- const sel=[...d.querySelectorAll('select')].find(x=>[...x.options].some(o=>(o.textContent||'').trim()==='FERIE'));
- const checks=[...d.querySelectorAll('input[type=checkbox]')].filter(visible);
- const labeled=(el,label)=>{let n=el;for(let i=0;i<5&&n;i++,n=n.parentElement){const t=(n.innerText||'').trim();if(t.length<180&&new RegExp('\\b'+label+'\\b','i').test(t))return n}return null};
- const dates=[...d.querySelectorAll('input:not([type=hidden]):not([type=checkbox])')].filter(visible).filter(x=>x.type==='text'||x.type==='date');
- const fromField=dates.find(x=>labeled(x,'Dal'));
- const toField=dates.find(x=>labeled(x,'Al'));
- const motivationField=[...d.querySelectorAll('textarea')].find(visible);
- const fullDay=checks.find(x=>labeled(x,'Giornata intera'));
- if(sel&&fromField&&toField&&fullDay&&motivationField){form={d,sel,fromField,toField,fullDay,motivationField};break}
-}
-if(!form)return 'request form fields not recognized';
-const option=[...form.sel.options].find(o=>(o.textContent||'').trim()===justification);
-if(!option)return 'justification not available';
-form.sel.value=option.value;form.sel.dispatchEvent(new Event('change',{bubbles:true}));
-form.fullDay.checked=true;form.fullDay.dispatchEvent(new Event('change',{bubbles:true}));
-set(form.fromField,from);set(form.toField,to);set(form.motivationField,motivation);
-if(form.sel.options[form.sel.selectedIndex].textContent.trim()!==justification||!form.fullDay.checked||form.fromField.value!==from||form.toField.value!==to||form.motivationField.value!==motivation)return 'request details could not be verified';
-const send=[...form.d.querySelectorAll('input[type=button],button,input[type=submit]')].find(x=>((x.value||x.textContent||'').trim()==='Invia')&&visible(x));
-if(!send)return 'send button not found';
-send.click();await new Promise(resolve=>setTimeout(resolve,1500));
-const text=docs().map(d=>(d.body&&d.body.innerText)||'').join(' ').toLowerCase();
-if(/richiesta (inserita|inviata|registrata)|operazione completata/.test(text)||!visible(form.sel))return 'sent';
-return 'portal did not confirm the request'`, string(from), string(to), string(motivation), string(justification))
-	v, err = s.eval(ctx, js)
-	if err != nil {
-		return fmt.Errorf("submitting PTO request: %w", err)
-	}
-	result, _ := v.(string)
-	if result != "sent" {
-		return fmt.Errorf("could not submit PTO request: %s", result)
+	// Filling sends nothing: only ptoSendJS submits.
+	for _, step := range []struct{ js, want string }{{ptoFillJS(request), "ready"}, {ptoSendJS, "sent"}} {
+		v, err := s.eval(ctx, step.js)
+		if err != nil {
+			return fmt.Errorf("submitting PTO request: %w", err)
+		}
+		if result, _ := v.(string); result != step.want {
+			return fmt.Errorf("could not submit PTO request: %s", result)
+		}
 	}
 	return nil
 }
+
+// ptoFormJS finds the leave form. Its controls share a generated id prefix
+// ("qlsjm_Dal"), and most stay hidden until a justification is chosen.
+const ptoFormJS = `const visible=e=>!!(e&&(e.offsetWidth||e.offsetHeight));
+let sel=null;
+for(const d of docs()){sel=[...d.querySelectorAll('select')].find(x=>[...x.options].some(o=>o.textContent.trim()==='FERIE'));if(sel)break}
+if(!sel)return 'request form not found';
+const d=sel.ownerDocument,w=d.defaultView,prefix=sel.id.slice(0,sel.id.lastIndexOf('_')+1),$=n=>d.getElementById(prefix+n);
+const problem=()=>w.ptoAlert||(visible($('txtMessage'))?$('txtMessage').innerText.trim():'');
+`
+
+// ptoFillJS fills the form as a user would, and returns "ready" once the
+// portal offers its send button, else what is wrong.
+func ptoFillJS(r PTORequest) string {
+	js := func(s string) string { b, _ := json.Marshal(s); return string(b) }
+	return ptoFormJS + fmt.Sprintf(`const justification=%s,from=%s,to=%s,motivation=%s;
+w.alert=m=>{w.ptoAlert=String(m)};
+const option=[...sel.options].find(o=>o.textContent.trim()===justification);
+if(!option)return 'justification not available';
+sel.value=option.value;sel.dispatchEvent(new w.Event('change',{bubbles:true}));
+// Two boxes read "Giornata intera"; the justification decides which one shows.
+const day=['cPeriodoBox','InteraBox'].map($).find(visible);
+if(day){if(!day.checked)day.click()}else if(visible($('TxtDalle')))return justification+' cannot be requested for a full day';
+const note=[...d.querySelectorAll('textarea')].find(visible);
+if(!visible($('Dal'))||!visible($('Al'))||!note)return 'request form fields not recognized';
+// The portal handles a text field when it loses focus.
+const type=(el,v)=>{el.dispatchEvent(new w.Event('focus'));el.value=v;for(const t of ['input','change','blur'])el.dispatchEvent(new w.Event(t,{bubbles:t!=='blur'}))};
+type($('Dal'),from);type($('Al'),to);type(note,motivation);
+if(problem())return problem();
+if(sel.value!==option.value||(day&&!day.checked)||$('Dal').value!==from||$('Al').value!==to||note.value!==motivation)return 'request details could not be verified';
+return visible($('InvioButton'))?'ready':'Zucchetti does not offer to send this request'`,
+		js(r.Justification), js(r.From.Format("02-01-2006")), js(r.To.Format("02-01-2006")), js(r.Motivation))
+}
+
+// ptoSendJS sends the filled form. The portal clears the justification when it
+// accepts a request, and shows a message when it does not.
+const ptoSendJS = ptoFormJS + `$('InvioButton').click();
+for(let i=0;i<20;i++){
+ if(sel.value==='')return 'sent';
+ if(problem())return problem();
+ await new Promise(resolve=>setTimeout(resolve,500));
+}
+return 'Zucchetti did not confirm the request. Check your requests there before sending it again'`
 
 func (w *webPortal) List(ctx context.Context) ([]Payslip, error) {
 	w.mu.Lock()
@@ -296,6 +309,8 @@ func newGhostWindow(ctx context.Context) (*mygo.Window, error) {
 			Hidden: true, Frameless: true, Transparent: true, Opacity: 0.01,
 			IgnoreMouseEvents: true, SkipTaskbar: true,
 		})
+		// Unhandled, a pop-up from the portal opens in the user's browser.
+		w.Page().SetWindowOpenHandler(func(mygo.WindowOpenRequest) *mygo.WindowOptions { return nil })
 		w.ShowInactive()
 		w.SetOpacity(0)
 		ch <- w
